@@ -193,3 +193,54 @@ func TestSystemBackupStoreExpiresRunsOfDeletedPolicies(t *testing.T) {
 	require.NoError(t, err)
 	require.ElementsMatch(t, []string{"deleted-policy", "safety"}, expired)
 }
+
+func TestResolveSystemUpgraderRuntimeOptions_NamedPipeDockerHost(t *testing.T) {
+	containerEnv, mounts, networkMode, err := resolveUpgraderRuntimeOptions(
+		t.Context(),
+		"npipe:////./pipe/docker_engine",
+		nil,
+		nil,
+		func() bool { return true },
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{"DOCKER_HOST=npipe:////./pipe/docker_engine"}, containerEnv)
+	require.Equal(t, mobyContainer.NetworkMode(""), networkMode)
+	require.Equal(t, []mobyMount.Mount{
+		{
+			Type:   mobyMount.TypeNamedPipe,
+			Source: `\\.\pipe\docker_engine`,
+			Target: `\\.\pipe\docker_engine`,
+		},
+	}, mounts)
+}
+
+func TestResolveSystemUpgraderRuntimeOptions_NamedPipeRenamed(t *testing.T) {
+	// The host engine pipe is mounted into this container under a different name; the upgrader
+	// must mount the real host pipe (the mount source), not the DOCKER_HOST target name.
+	current := &mobyContainer.InspectResponse{
+		Mounts: []mobyContainer.MountPoint{{
+			Type:        mobyMount.TypeNamedPipe,
+			Source:      `\\.\pipe\docker_engine`,
+			Destination: `\\.\pipe\arcane_engine`,
+		}},
+	}
+	containerEnv, mounts, networkMode, err := resolveUpgraderRuntimeOptions(
+		t.Context(),
+		"npipe:////./pipe/arcane_engine",
+		current,
+		nil,
+		func() bool { return true },
+		nil,
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{"DOCKER_HOST=npipe:////./pipe/arcane_engine"}, containerEnv)
+	require.Equal(t, mobyContainer.NetworkMode(""), networkMode)
+	require.Equal(t, []mobyMount.Mount{
+		{
+			Type:   mobyMount.TypeNamedPipe,
+			Source: `\\.\pipe\docker_engine`,
+			Target: `\\.\pipe\arcane_engine`,
+		},
+	}, mounts)
+}
