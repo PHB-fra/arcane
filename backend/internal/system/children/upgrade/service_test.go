@@ -18,6 +18,7 @@ import (
 	"gorm.io/gorm"
 
 	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
 	mobyClient "github.com/moby/moby/client"
 
 	"kit.getarcane.app/sys/crypto"
@@ -610,4 +611,30 @@ func newSettingsDockerService(t *testing.T, dockerClient *mobyClient.Client) *do
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, settingsService.Stop(context.WithoutCancel(t.Context()))) })
 	return dockerInternal.NewDockerClientService(t.Context(), db, settingsService, dockerInternal.ClientServiceOptions{}).WithClient(dockerClient)
+}
+
+func TestUpgradeLogMountWindowsContainer(t *testing.T) {
+	current := mobyContainer.InspectResponse{
+		Platform: "windows",
+		Mounts: []mobyContainer.MountPoint{
+			{Type: mobyMount.TypeNamedPipe, Source: `\\.\pipe\docker_engine`, Destination: `\\.\pipe\docker_engine`},
+			{Type: mobyMount.TypeVolume, Name: "arcane-agent-data", Destination: `c:\app\data`},
+		},
+	}
+	got := upgradeLogMount(current)
+	require.NotNil(t, got)
+	require.Equal(t, mobyMount.TypeVolume, got.Type)
+	require.Equal(t, "arcane-agent-data", got.Source)
+	require.Equal(t, `C:\app\data`, got.Target)
+}
+
+func TestUpgradeLogMountLinuxContainer(t *testing.T) {
+	current := mobyContainer.InspectResponse{
+		Platform: "linux",
+		Mounts:   []mobyContainer.MountPoint{{Type: mobyMount.TypeVolume, Name: "arcane-data", Destination: "/app/data"}},
+	}
+	got := upgradeLogMount(current)
+	require.NotNil(t, got)
+	require.Equal(t, "arcane-data", got.Source)
+	require.Equal(t, "/app/data", got.Target)
 }
