@@ -177,3 +177,15 @@ func TestAwaitContainerWaitResponseInternal_ClosedErrorChannelStillReadsStatus(t
 	require.NoError(t, err)
 	require.Equal(t, int64(7), status)
 }
+
+func TestBuildTrivyHostConfig_CarriesIsolation(t *testing.T) {
+	withIsolation := BuildHostConfig(HostConfigOptions{
+		Runtime: RuntimeOptions{NetworkMode: "nat", Isolation: "process"},
+	})
+	require.Equal(t, mobyContainer.Isolation("process"), withIsolation.Isolation)
+
+	withoutIsolation := BuildHostConfig(HostConfigOptions{
+		Runtime: RuntimeOptions{NetworkMode: "bridge"},
+	})
+	require.Equal(t, mobyContainer.Isolation(""), withoutIsolation.Isolation)
+}
