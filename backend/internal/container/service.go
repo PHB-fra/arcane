@@ -2666,7 +2666,13 @@ func (s *ContainerService) CreateExec(ctx context.Context, containerID string, o
 	}
 
 	cmd := []string{cmp.Or(opts.Shell, "/bin/sh")}
-	if opts.Shell == AutoShell {
+	shell := strings.TrimSpace(opts.Shell)
+	switch {
+	case runtime.GOOS == "windows" && (shell == "" || shell == AutoShell || shell == "sh" || shell == "bash" || strings.HasPrefix(shell, "/")):
+		// Windows containers have no /bin/sh; use cmd.exe unless a Windows shell
+		// was requested explicitly (e.g. powershell.exe).
+		cmd = []string{"cmd.exe"}
+	case opts.Shell == AutoShell:
 		cmd = []string{"/bin/sh", "-c", "command -v bash >/dev/null 2>&1 && exec bash || exec sh"}
 	}
 
