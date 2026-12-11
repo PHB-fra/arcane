@@ -4,8 +4,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/moby/moby/api/types/container"
-	"github.com/moby/moby/api/types/mount"
+	mobyContainer "github.com/moby/moby/api/types/container"
+	mobyMount "github.com/moby/moby/api/types/mount"
 )
 
 // preserveWindowsVolumeBinds pins the volumes of a Windows container like
@@ -13,20 +13,20 @@ import (
 // breaks drive letters, so it misses name:C:\path binds and adds a second mount on
 // the same path, which Windows refuses. Volumes are kept as -v binds here, which
 // Docker also matches against VOLUME paths declared by the image.
-func preserveWindowsVolumeBinds(binds []string, mounts []mount.Mount, mountPoints []container.MountPoint) ([]string, []mount.Mount) {
+func preserveWindowsVolumeBinds(binds []string, mounts []mobyMount.Mount, mountPoints []mobyContainer.MountPoint) ([]string, []mobyMount.Mount) {
 	binds = slices.Clone(binds)
 	mounts = slices.Clone(mounts)
 
 	for _, mp := range mountPoints {
 		volumeName := strings.TrimSpace(mp.Name)
-		if mp.Type != mount.TypeVolume || volumeName == "" {
+		if mp.Type != mobyMount.TypeVolume || volumeName == "" {
 			continue
 		}
-		if i := slices.IndexFunc(mounts, func(m mount.Mount) bool {
+		if i := slices.IndexFunc(mounts, func(m mobyMount.Mount) bool {
 			return strings.EqualFold(strings.TrimRight(m.Target, `\/`), strings.TrimRight(mp.Destination, `\/`))
 		}); i >= 0 {
-			if mounts[i].Type == mount.TypeVolume {
-				mounts[i] = mount.Mount{
+			if mounts[i].Type == mobyMount.TypeVolume {
+				mounts[i] = mobyMount.Mount{
 					Type:           mounts[i].Type,
 					Source:         volumeName,
 					Target:         mounts[i].Target,
