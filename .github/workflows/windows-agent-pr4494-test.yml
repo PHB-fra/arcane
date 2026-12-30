@@ -1,0 +1,149 @@
+name: Windows agent test build (PR 4494)
+
+# Test build of getarcaneapp/arcane#4494 with the official helper images.
+# It only moves the pr4494* tags, never the ltsc-preview ones.
+on:
+  push:
+    branches: [windows-agent-pr4494-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  AGENT_IMAGE: ghcr.io/phb-fra/arcane-agent-windows
+  # The official images, as the pull request uses them.
+  RUSTIC_IMAGE: docker.io/getarcaneapp/rustic:latest
+  TOOLS_IMAGE: ghcr.io/getarcaneapp/tools:latest
+
+jobs:
+  # Runs the commands Arcane sends to its helper containers, on real Windows hosts.
+  helpers-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Test the helper images
+        shell: pwsh
+        run: ./.github/scripts/test-windows-helpers.ps1 -Tools $env:TOOLS_IMAGE -Rustic $env:RUSTIC_IMAGE
+
+  agent:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: |
+            backend/go.sum
+            docker/windows-image/go.sum
+
+      - name: Build the agent images
+        env:
+          GOWORK: "off"
+        run: |
+          mkdir -p out
+          version="$(jq -r .version .arcane.json)"
+          pkg=getarcane.dev/arcane/v3/internal/config
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -C backend -tags exclude_frontend -trimpath \
+            -ldflags "-w -s -X $pkg.Version=$version -X $pkg.Revision=$GITHUB_SHA -X $pkg.BuildTime=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -o ../out/arcane-agent.exe ./cmd/main.go
+          go build -C docker/windows-image -o ../../out/windows-image .
+          for release in ltsc2022 ltsc2025; do
+            mkdir -p "out/$release"
+            out/windows-image build -base "mcr.microsoft.com/windows/nanoserver:$release" -exe out/arcane-agent.exe \
+              -tag "$AGENT_IMAGE:pr4494-$release" -out "out/$release/image.tar" -load-out "out/$release/load.tar" \
+              -label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              -label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              -label "org.opencontainers.image.version=$version" \
+              -label 'org.opencontainers.image.description=Unofficial test build of getarcaneapp/arcane#4494 for Windows Server. Not supported by the Arcane maintainers.'
+          done
+
+      - name: Upload images
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent
+          path: out/
+          retention-days: 1
+          compression-level: 0
+
+  agent-smoke:
+    needs: agent
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - release: ltsc2022
+            runner: windows-2022
+          - release: ltsc2025
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Download images
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: agent
+          path: out
+
+      - name: Smoke test
+        shell: pwsh
+        run: |
+          if ((Get-Service docker).Status -ne 'Running') { Start-Service docker }
+          docker load -i "out\${{ matrix.release }}\load.tar"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          # The manager is unreachable on purpose: the agent must stay up and keep retrying.
+          docker run -d --name smoke --isolation process `
+            -e ARCANE_AGENT=true `
+            -e ARCANE_MANAGER_API_URL=http://127.0.0.1:9 `
+            -e ARCANE_AGENT_TOKEN=arc_smoketest `
+            -e ARCANE_AGENT_TRANSPORT=websocket `
+            -v \\.\pipe\docker_engine:\\.\pipe\docker_engine `
+            "${env:AGENT_IMAGE}:pr4494-${{ matrix.release }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Start-Sleep -Seconds 15
+          $running = docker inspect -f '{{.State.Running}}' smoke
+          docker logs smoke
+          docker rm -f smoke | Out-Null
+          if ($running -ne 'true') { Write-Error 'The agent exited instead of staying up'; exit 1 }
+
+  agent-publish:
+    needs: agent-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+    env:
+      REGISTRY_USERNAME: ${{ github.actor }}
+      REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Download images
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: agent
+          path: out
+
+      - name: Push the agent images
+        run: |
+          chmod +x out/windows-image
+          for release in ltsc2022 ltsc2025; do
+            out/windows-image push -tar "out/$release/image.tar" -tag "$AGENT_IMAGE:pr4494-$release"
+          done
+          out/windows-image index -tag "$AGENT_IMAGE:pr4494" -from "$AGENT_IMAGE:pr4494-ltsc2022" -from "$AGENT_IMAGE:pr4494-ltsc2025"
