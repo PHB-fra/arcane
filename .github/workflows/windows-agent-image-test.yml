@@ -1,0 +1,127 @@
+name: Windows agent image test
+
+# Fork-only test of feat/windows-agent-image. It only moves the imgtest* tags, never ltsc-preview.
+# A push publishes builds 1 and 2 and points imgtest at build 1. A manual run points imgtest at build 2.
+on:
+  push:
+    branches: [windows-agent-image-test]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/phb-fra/arcane-agent-windows
+
+jobs:
+  # Runs the real publishing script against a throwaway registry, seeded with the official Linux image.
+  publish-script:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      registry:
+        image: registry:2
+        ports: ['5000:5000']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+      - name: Run add-windows-agent.sh
+        env:
+          IMAGE_VERSION: 9.9.9
+          IMAGE_CHANNEL: release
+        run: |
+          local=localhost:5000/getarcaneapp/agent
+          docker buildx imagetools create --tag "$local:v9.9.9" ghcr.io/getarcaneapp/agent:latest
+          docker buildx imagetools inspect --raw "$local:v9.9.9" > before.json
+          sed "s#^image=.*#image=$local#" scripts/ci/add-windows-agent.sh > /tmp/add.sh
+          bash /tmp/add.sh
+          docker buildx imagetools inspect --raw "$local:v9.9.9" > after.json
+          docker buildx imagetools inspect --raw "$local:latest" > latest.json
+          jq -c '.manifests[] | [.digest, .platform, .annotations]' after.json
+          cmp after.json latest.json
+          jq -e '[.manifests[].platform | select(.os == "windows") | ."os.version"] | length == 2 and (.[0] | startswith("10.0.26100")) and (.[1] | startswith("10.0.20348"))' after.json
+          # Every Linux entry must survive unchanged.
+          jq -e --slurpfile b before.json '[.manifests[].digest] as $a | all($b[0].manifests[].digest; . as $d | $a | index($d) != null)' after.json
+
+  publish:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push both builds
+        run: |
+          for n in 1 2; do
+            docker buildx build --push --file docker/Dockerfile-agent-windows \
+              --platform 'windows(10.0.26100)/amd64,windows(10.0.20348)/amd64' \
+              --build-arg "VERSION=$(jq -r .version .arcane.json)-imgtest.$n" \
+              --build-arg "REVISION=$GITHUB_SHA" \
+              --build-arg "BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label 'org.opencontainers.image.description=Unofficial Arcane agent test build for Windows Server. Not supported by the Arcane maintainers.' \
+              --tag "$IMAGE:imgtest-$n" .
+          done
+
+  smoke:
+    needs: publish
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, windows-2025]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - name: Pull and start the agent
+        shell: pwsh
+        run: |
+          if ((Get-Service docker).Status -ne 'Running') { Start-Service docker }
+          docker pull "${env:IMAGE}:imgtest-1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          docker image inspect -f '{{.OsVersion}} {{json .Config}}' "${env:IMAGE}:imgtest-1"
+          # The manager is unreachable on purpose: the agent must stay up and keep retrying.
+          docker run -d --name smoke --isolation process `
+            -e ARCANE_MANAGER_API_URL=http://127.0.0.1:9 `
+            -e ARCANE_AGENT_TOKEN=arc_smoketest `
+            -v \\.\pipe\docker_engine:\\.\pipe\docker_engine `
+            -v smoke-data:C:\app\data `
+            "${env:IMAGE}:imgtest-1"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Start-Sleep -Seconds 20
+          $running = docker inspect -f '{{.State.Running}}' smoke
+          docker logs smoke
+          docker rm -f smoke | Out-Null
+          if ($running -ne 'true') { Write-Error 'The agent exited instead of staying up'; exit 1 }
+
+  point:
+    needs: smoke
+    if: ${{ !cancelled() && (needs.smoke.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the imgtest tag
+        run: |
+          docker buildx imagetools create --tag "$IMAGE:imgtest" "$IMAGE:imgtest-${{ github.event_name == 'push' && '1' || '2' }}"
+          docker buildx imagetools inspect "$IMAGE:imgtest"
